@@ -3015,11 +3015,56 @@ async function loadConfig() {
   }
 
   // 任务计划构成（让用户知道会自动做什么）
-  pairs.push(['Cron 触发', '每小时 1 次（0 * * * *）'],
+  pairs.push(['Cron 触发', '每 5 分钟 1 次（*/5 * * * *；续期与任务计划仍只在整点执行）'],
     ['任务时点（UTC+8）', '09 签到 / 10 活跃 / 21 签到'],
     ['凭据加密', 'AES-GCM（密钥来自 CREDENTIAL_KEY secret）'])
 
+  // 每日自动签到（所有 checkin:true 的供应商，cn/global 两个分片）
+  const sched = await api('/admin/checkin/schedule')
+  if (sched.ok && sched.body) {
+    pairs.push(['每日自动签到', sched.body.enabled
+      ? `已开启：每天 ${sched.body.label}（UTC+8）`
+      : '未启用'])
+  }
+
   box.appendChild(wrapTable(buildTable(['项', '值'], pairs)))
+
+  // ── 自动签到设置（可直接改） ──
+  //
+  // ⚠️ 时间按 **UTC+8**，与项目其它签到日界一致（Workers 恒 UTC，不能取本机时区）。
+  if (sched.ok && sched.body) {
+    const h = document.createElement('h3')
+    h.textContent = '每日自动签到'
+    box.appendChild(h)
+    const tip = document.createElement('p'); tip.className = 'hint'
+    tip.textContent = '到点后自动调用所有支持签到的供应商（逐账号串行；失败原因会写进日志）。时间按 UTC+8。'
+    box.appendChild(tip)
+
+    const row = document.createElement('div'); row.className = 'row'
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'; cb.id = 'checkin-auto-enabled'
+    cb.checked = sched.body.enabled !== false
+    const lbl = document.createElement('label')
+    lbl.htmlFor = 'checkin-auto-enabled'; lbl.textContent = '启用'
+    const time = document.createElement('input')
+    time.type = 'time'; time.step = '300'; time.id = 'checkin-auto-time'
+    time.value = typeof sched.body.label === 'string' ? sched.body.label : '09:00'
+    time.setAttribute('aria-label', '自动签到时间（UTC+8）')
+    const btn = document.createElement('button'); btn.textContent = '保存'
+    btn.onclick = async () => {
+      const m = /^(\d{2}):(\d{2})$/.exec(time.value)
+      if (!m) { alert('时间格式应为 HH:MM'); return }
+      const r = await api('/admin/checkin/schedule', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: cb.checked, hour: Number(m[1]), minute: Number(m[2]) }),
+      })
+      if (!r.ok) { alert('保存失败：' + JSON.stringify(r.body)); return }
+      alert(r.body.enabled ? `已保存：每天 ${r.body.label}（UTC+8）` : '已关闭每日自动签到')
+      loadConfig()
+    }
+    row.appendChild(cb); row.appendChild(lbl); row.appendChild(time); row.appendChild(btn)
+    box.appendChild(row)
+  }
 
   const note = document.createElement('p'); note.className = 'hint'
   note.textContent = '⚠️ 运行时配置目前通过 wrangler 的 vars / secret 管理，面板暂不支持在线修改。'

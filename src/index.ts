@@ -91,6 +91,12 @@ import {
   toApiKeyView,
 } from './store/apikeys.js'
 import { fetchBalance } from './upstream/checkin.js'
+import { cstDay } from './upstream/travel.js'
+import {
+  formatCheckinSchedule,
+  normalizeCheckinSchedule,
+  shouldRunCheckin,
+} from './checkin-schedule.js'
 import { listTasks } from './upstream/tasks.js'
 import { listModels, pickCredential } from './gateway/models.js'
 /**
@@ -454,6 +460,101 @@ async function realmForProvider(
   }
   // 都没账号：用调用方指定的（或默认 cn），让后续逻辑如实报「没有账号」
   return requested === undefined || requested === '' ? 'cn' : requested
+}
+
+/**
+ * 逐账号执行「签到」（供 `/admin/checkin/all` 与 cron 自动签到共用）。
+ *
+ * ⚠️ **逐账号串行**（不是 `Promise.all`）：Workers 同时出站连接上限是 6，
+ * 且并行打上游更容易触发风控。
+ *
+ * ⚠️ 只对**声明了 `checkin: true`** 的供应商执行 —— 其余家显式记录跳过原因，
+ * 不静默忽略（用户需要知道「为什么这家没签」）。
+ */
+async function runCheckinSweep(
+  env: Env,
+  realm: string,
+  only: string,
+  now: number,
+  options: { skipCheckedToday?: boolean } = {},
+): Promise<{
+  realm: string
+  total: number
+  ok: number
+  skipped: number
+  failed: number
+  results: Array<Record<string, unknown>>
+}> {
+  const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  const accounts = await pool.listAccounts(realm, now)
+  const results: Array<Record<string, unknown>> = []
+  const today = cstDay(now)
+
+  for (const account of accounts) {
+    const providerId = account.provider ?? DEFAULT_PROVIDER
+    if (only !== '' && providerId !== only) continue
+    if (account.disabled) {
+      results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号已禁用' })
+      continue
+    }
+    // 自动签到专用：今天已经签过的账号直接跳过（`lastCheckinDay` 是权威记录）。
+    if (options.skipCheckedToday === true && account.lastCheckinDay === today) {
+      results.push({
+        uid: account.uid, provider: providerId, ok: true, skipped: true, alreadyDone: true,
+        detail: `今日已签到（${today}），自动跳过`,
+      })
+      continue
+    }
+    const provider = findProvider(providerId)
+    if (provider === undefined) {
+      results.push({ uid: account.uid, provider: providerId, ok: false, detail: '未知供应商' })
+      continue
+    }
+    if (!provider.capabilities.checkin || provider.checkin === undefined) {
+      // ⚠️ 显式说明原因，不静默跳过
+      results.push({
+        uid: account.uid,
+        provider: providerId,
+        ok: false,
+        skipped: true,
+        detail: provider.capabilities.checkinBlockedReason ?? '该供应商不支持签到',
+      })
+      continue
+    }
+    const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+    if (credential === undefined) {
+      results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号缺少凭据' })
+      continue
+    }
+    const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
+    try {
+      const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+      results.push({
+        uid: account.uid, provider: providerId, nickname: account.nickname,
+        ok: true, alreadyDone: r.alreadyDone, gained: r.gained, detail: r.detail,
+      })
+      // ⚠️ 记录**签到日**（面板「签到 YYYY-MM-DD」标签的数据源，也是自动签到的幂等判据）。
+      if (r.alreadyDone || r.gained >= 0) {
+        const at = Date.now()
+        await pool.noteCheckinDone(account.uid, at).catch(() => {})
+        await pool.noteSuccess(account.uid, at).catch(() => {})
+      }
+    } catch (error) {
+      results.push({
+        uid: account.uid, provider: providerId, nickname: account.nickname,
+        ok: false, detail: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return {
+    realm,
+    total: results.length,
+    ok: results.filter((r) => r.ok === true).length,
+    skipped: results.filter((r) => r.skipped === true).length,
+    failed: results.filter((r) => r.ok !== true && r.skipped !== true).length,
+    results,
+  }
 }
 
 /**
@@ -2602,83 +2703,33 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ done: false, message: '未知的会话类型' })
   }
 
-  // ── 全部供应商一键签到 ──
+  // ── 全部供应商一键签到（手动） ──
   //
-  // ⚠️ 逐账号**串行**（不是 Promise.all）：同时出站连接上限是 6，
-  // 且并行打上游更容易触发风控。
-  //
-  // 只对**声明了 checkin: true** 的供应商执行 —— 其余家显式跳过并说明原因，
-  // 不静默忽略（用户需要知道「为什么这家没签」）。
+  // 实际执行逻辑与「每日自动签到」共用 {@link runCheckinSweep}（同一份代码，
+  // 避免两条路径的判据分叉）。
   if (path === '/admin/checkin/all' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as { realm?: string; provider?: string }
-    const realm = body.realm ?? 'cn'
-    const only = body.provider ?? ''
-    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const accounts = await pool.listAccounts(realm, Date.now())
-    const results: Array<Record<string, unknown>> = []
+    return json(await runCheckinSweep(env, body.realm ?? 'cn', body.provider ?? '', Date.now()))
+  }
 
-    for (const account of accounts) {
-      const providerId = account.provider ?? DEFAULT_PROVIDER
-      if (only !== '' && providerId !== only) continue
-      if (account.disabled) {
-        results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号已禁用' })
-        continue
-      }
-      const provider = findProvider(providerId)
-      if (provider === undefined) {
-        results.push({ uid: account.uid, provider: providerId, ok: false, detail: '未知供应商' })
-        continue
-      }
-      if (!provider.capabilities.checkin || provider.checkin === undefined) {
-        // ⚠️ 显式说明原因，不静默跳过
-        results.push({
-          uid: account.uid,
-          provider: providerId,
-          ok: false,
-          skipped: true,
-          detail: provider.capabilities.checkinBlockedReason ?? '该供应商不支持签到',
-        })
-        continue
-      }
-      const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) {
-        results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号缺少凭据' })
-        continue
-      }
-      const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-      try {
-        const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
-        results.push({
-          uid: account.uid, provider: providerId, nickname: account.nickname,
-          ok: true, alreadyDone: r.alreadyDone, gained: r.gained, detail: r.detail,
-        })
-        // ⚠️ 记录**签到日**（面板「签到 YYYY-MM-DD」标签的数据源）。
-        //
-        // 原实现只调 `noteSuccess`，而它**不写** `lastCheckinDay` —— 于是那句
-        // 「记录签到日」的注释从来没有兑现，面板标签永远为空（实测
-        // `/admin/accounts` 上两个 buddy 账号的 `lastCheckinDay` 都是 `""`）。
-        // Go 侧对应的 `Pool.NoteCheckinDone`（`internal/panel/panel.go:494,499`）
-        // 与清熔断是两个独立动作，故这里也分两次调用。
-        if (r.alreadyDone || r.gained >= 0) {
-          const at = Date.now()
-          await pool.noteCheckinDone(account.uid, at).catch(() => {})
-          await pool.noteSuccess(account.uid, at).catch(() => {})
-        }
-      } catch (error) {
-        results.push({
-          uid: account.uid, provider: providerId, nickname: account.nickname,
-          ok: false, detail: error instanceof Error ? error.message : String(error),
-        })
-      }
-    }
-    return json({
-      realm,
-      total: results.length,
-      ok: results.filter((r) => r.ok === true).length,
-      skipped: results.filter((r) => r.skipped === true).length,
-      failed: results.filter((r) => r.ok !== true && r.skipped !== true).length,
-      results,
+  // ── 每日自动签到设置（读取 / 修改） ──
+  //
+  // ⚠️ 设置存在 `cn` 分片当全局值用（与 providerSettings 同口径）：
+  // 它描述「服务级调度策略」，与 realm 无关。
+  if (path === '/admin/checkin/schedule' && request.method === 'GET') {
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const schedule = await pool.getCheckinSchedule()
+    return json({ ...schedule, label: formatCheckinSchedule(schedule) })
+  }
+  if (path === '/admin/checkin/schedule' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const schedule = await pool.setCheckinSchedule({
+      enabled: body['enabled'],
+      hour: body['hour'],
+      minute: body['minute'],
     })
+    return json({ ok: true, ...schedule, label: formatCheckinSchedule(schedule) })
   }
 
   // ── buddy 每日任务（签到 + 全部成长任务 + 真实对话任务 + 领奖） ──
@@ -3762,6 +3813,12 @@ function hourUtc8(now: number): number {
   return new Date(now + CST_OFFSET).getUTCHours()
 }
 
+/** 取当前 UTC+8 分钟（自动签到的时点判断用）。 */
+function minuteUtc8(now: number): number {
+  const CST_OFFSET = 8 * 60 * 60 * 1000
+  return new Date(now + CST_OFFSET).getUTCMinutes()
+}
+
 /**
  * Cron 扇出：**只唤起，不执行**。
  *
@@ -3844,8 +3901,10 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
 
 async function scheduled(event: ScheduledController, env: Env): Promise<void> {
   const now = Date.now()
+  const hour = hourUtc8(now)
+  const minute = minuteUtc8(now)
 
-  // ⚠️ **主动续期扫一遍（每个整点都做，与是否有任务时点无关）。**
+  // ⚠️ **主动续期：只在整点扫一遍**
   //
   // ## 🔴 为什么必须主动续期（用户报「其它账号的稳定性能不能提升一下，
   //    动不动就掉登录」）
@@ -3857,22 +3916,52 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
   // ⚠️ 参考实现为此专门有 `refresh-scheduler.ts`，并在 `refresh.ts:1` 写明：
   // > 在凭据过期前**提前 1 小时**触发刷新（对齐真实插件的 `36e5`）。
   //
-  // 本服务的 cron 恰好是**每小时一条**，天然就是这个「提前量」的载体 ——
-  // 故在这里扫一遍：**快过期的就提前换掉**，让 401 不再发生。
+  // cron 现在是**每 5 分钟一次**（为了自动签到的分钟级时点），但续期不需要
+  // 那么频繁 —— 只在整点（`minute === 0`）扫，避免每 5 分钟解密全部凭据。
   //
   // ⚠️ 扫到失败**不抛**：一条 cron 不能因为某个账号续期失败就整体不跑
   //（那会让任务分发也一起停掉）。逐账号 try，如实记日志。
-  try {
-    await refreshExpiringCredentials(env, now)
-  } catch (error) {
-    console.error('[cron] 主动续期整体失败：', error instanceof Error ? error.message : String(error))
+  if (minute === 0) {
+    try {
+      await refreshExpiringCredentials(env, now)
+    } catch (error) {
+      console.error('[cron] 主动续期整体失败：', error instanceof Error ? error.message : String(error))
+    }
   }
 
-  const hour = hourUtc8(now)
+  // ── 每日自动签到（用户可在面板「配置」里改时间/关闭） ──
+  //
+  // ⚠️ 与「buddy 每日任务」是**两件事**：这里只调各供应商的 `checkin()`，
+  // 覆盖 cn / global 两个分片、所有 `capabilities.checkin === true` 的家。
+  // `lastCheckinDay` 是幂等判据：今天已签的账号直接跳过，cron 重试也不会重复签。
+  try {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const schedule = await cnPool.getCheckinSchedule()
+    if (shouldRunCheckin(schedule, now)) {
+      for (const realm of ['cn', 'global']) {
+        const sweep = await runCheckinSweep(env, realm, '', now, { skipCheckedToday: true })
+        console.log(
+          `[cron] 自动签到 ${realm}（UTC+8 ${formatCheckinSchedule(schedule)}）：`
+            + `总计 ${sweep.total}，成功 ${sweep.ok}，跳过 ${sweep.skipped}，失败 ${sweep.failed}`,
+        )
+        for (const r of sweep.results) {
+          if (r['ok'] !== true && r['skipped'] !== true) {
+            console.error(
+              `[cron] 自动签到失败 ${String(r['provider'])} ${String(r['uid'])}：${String(r['detail'])}`,
+            )
+          }
+        }
+      }
+    }
+  } catch (error) {
+    console.error('[cron] 自动签到整体失败：', error instanceof Error ? error.message : String(error))
+  }
+
   const plan = SCHEDULE_UTC8[hour]
 
-  // 非任务时点：**续期已经做过了**，这里再返回。
-  // ⚠️ 注意：续期在 return **之前** —— 这正是「非任务时点也保持登录态」的关键。
+  // 任务计划仍只在**整点**分发（时点表是小时级）。
+  if (minute !== 0) return
+  // 非任务时点：续期与自动签到已经做过了，这里再返回。
   if (plan === undefined) {
     console.log(`[cron] ${event.cron} UTC+8 ${hour} 时点无任务，已做完续期扫描`)
     return

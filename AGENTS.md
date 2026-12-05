@@ -2377,6 +2377,13 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 11. **国际版要求首条消息是 `system`**：`www.workbuddy.ai` 硬要求首条 `role:'system'`，
     否则报 400 + `11128`（**伪装成安全拦截**）。`VariantConfig.requiresSystemFirst` 只在**缺失**时
     补一条默认 system（客户端自己传了就尊重它，不覆盖用户的系统提示词）。
+12. **每日自动签到（2026-12 新增）**：cron 从 `0 * * * *` 改为 **`*/5 * * * *`**
+    （仍是 1 条配额）以支持分钟级时点；`scheduled()` 里按 UTC+8 判断
+    `checkinSchedule`（默认开启、09:00，可面板「配置」改/关），
+    到点后对 **cn + global 两个分片**所有 `capabilities.checkin === true` 的账号
+    逐账号串行调用 `provider.checkin()`。`lastCheckinDay` 是当日幂等判据
+    （今天已签的跳过），与手动 `/admin/checkin/all` 共用同一 `runCheckinSweep`，
+    避免两条路径判据分叉。续期与 buddy 任务计划仍只在**整点**执行。
 
 ### 9.11 供应商能力矩阵（**12 家**）
 

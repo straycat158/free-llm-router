@@ -26,6 +26,10 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
 import {
+  type CheckinSchedule,
+  normalizeCheckinSchedule,
+} from '../checkin-schedule.js'
+import {
   type AccountState,
   createAccountState,
   healthy,
@@ -465,6 +469,24 @@ export class AccountPoolDO extends DurableObject<Env> {
       order: input.order.filter((x) => typeof x === 'string'),
       disabled: input.disabled.filter((x) => typeof x === 'string'),
     })
+  }
+
+  /**
+   * 读**每日自动签到**设置（全局设置，固定存在 `cn` 分片）。
+   *
+   * ⚠️ 它描述的是「服务级调度策略」，与 realm 无关 —— 按分片各存一份会让
+   * 面板显示与实际执行不一致（与 `getProviderSettings` 同口径）。
+   */
+  async getCheckinSchedule(): Promise<CheckinSchedule> {
+    const raw = await this.ctx.storage.get<unknown>('checkinSchedule')
+    return normalizeCheckinSchedule(raw)
+  }
+
+  /** 写每日自动签到设置（返回落盘后的规范值，调用方据此回显）。 */
+  async setCheckinSchedule(input: unknown): Promise<CheckinSchedule> {
+    const value = normalizeCheckinSchedule(input)
+    await this.ctx.storage.put('checkinSchedule', value)
+    return value
   }
 
   /** 账号池计数摘要（供 `/healthz` 与面板）。 */
