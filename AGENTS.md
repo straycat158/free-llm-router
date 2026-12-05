@@ -2330,13 +2330,22 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
    （国际版在 `global`），而原实现只看 `?realm=`（缺省 `cn`）⇒ 国际版**永远不会出现**，
    表现为「账号登录好了、别处也能用，但 `/v1/models` 里没有它」。且**每个账号要连它的 realm 一起记**
    （取凭据必须回到**同一个分片**的 DO stub）。
-4. **codearts 与 trae 的登录：架构上不可行，已如实改回 `login: false`**
-   （提交 `bcb140a` → `0a4fa3a` → `6ba627e` → `5ce02b7`）。曾尝试「浏览器回跳 + `auth_callback_url`
-   指向本服务」，但实测：
+4. **登录可行性：codearts 不可行；trae 已改为可用（PKCE）**
+   （历史提交 `bcb140a` → `0a4fa3a` → `6ba627e` → `5ce02b7`）。
    - **codearts**：登录跳转链在**服务端会死循环**（浏览器被反复送回登录页），
-     且其回调**只认本机 `127.0.0.1` 端口** —— Worker 收不到；
-   - **trae**：**强制**回调 `127.0.0.1`（本机端口）—— Worker 收不到。
-   ⇒ 两家都只能**导入凭据**。这与旧文档「可以指向本服务 URL」的乐观判断相反，**以本节为准**。
+     且其回调**只认本机 `127.0.0.1` 端口** —— Worker 收不到 ⇒ 只能导入凭据
+     （`login: false`，**不变**）。
+   - **trae**：**2026-12 重新逆向，改为 `login: true`**。旧结论「强制回调
+     `127.0.0.1`」是**从参考实现推断**（它只是自己起 18080 端口，从未验证远程
+     回调），不是实测。新版 `www.trae.cn` 网页登录是标准 **OAuth 2.0 PKCE**：
+     前端产物里 `GetPCAuthCode`（入参含 `CodeChallenge/CodeChallengeMethod/
+     RedirectURI`）与 `ExchangeToken`（支持 `AuthCode` + `CodeVerifier`）可逐字
+     核对。故本服务支持①自动回跳（登录 URL 带 `code_challenge`，回跳
+     `/login/trae/callback/<state>`，轮询时用会话里的 verifier 兑换）与
+     ②粘贴回跳地址兜底（若浏览器停在 `127.0.0.1:18080` 连接失败页，用户把
+     地址栏完整链接粘进面板 → `/admin/providers/login/paste` 解析兑换）。
+     ⚠️ 自动回跳仍建议用真实浏览器最终确认；粘贴兜底不依赖浏览器能否访问本服务。
+   ⇒ codearts 只能导入凭据；trae 可用浏览器登录。
 5. **cline 设备码登录已接线**（提交 `12df087`，RFC 8628 风格 WorkOS **用户码**式：
    `/admin/providers/login/{start,poll}` 三步 + `/api/v1/auth/register`）。
    ⚠️ 轮询状态（`intervalMs` / `nextPollAt` / `deadline`）**必须持久化在登录会话载荷里** ——
@@ -2390,7 +2399,7 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 | `minimax` | ✕ | ✓ | ✓ |
 | `codearts` | ✕ | ✓ | ✓ |
 | `lobsterai` | ✕ | ✓ | ✓ |
-| `trae` | ✕ | ✓ | ✓ |
+| `trae` | ✓ | ✓ | ✓ |
 | `qoder` | ✓ | ✓ | ✓ |
 | `opencode` | ✕ | ✓ | ✕ |
 | `raccoon` | ✓ | ✓ | ✕ |
@@ -2401,7 +2410,8 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
 
 - **codearts**：登录跳转链在服务端死循环，且回调只认本机 `127.0.0.1` 端口 —— 上游协议限制，
   只能从码道 IDE / 桌面端导出凭据后粘贴导入。
-- **trae**：**强制**回调 `127.0.0.1`（本机端口），Worker 收不到 —— 上游协议限制，只能导入凭据。
+- **trae**：✅ **可用**（2026-12 改为 `login: true`）—— 浏览器登录走 OAuth 2.0 PKCE；
+  若浏览器停在 `127.0.0.1:18080` 连接失败页，可把地址栏完整链接粘进面板完成登录。
 - **lobsterai**：登录把授权回调打回本机 `127.0.0.1` 的临时端口，Workers 无法监听本地端口，
   也没有设备码轮询之类的替代流程；需在桌面客户端完成登录后导出凭据 JSON
   （含 `access_token` / `refresh_token` / `user_id` / `uuid` / `first_keyfrom` / `latest_keyfrom`，

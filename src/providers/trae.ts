@@ -19,7 +19,7 @@
  *    `extras` 里，缺失时**现场生成一次并提示**（见 `parseCredential`）。
  * 5. 有**每日签到**（`checkin_credits/status` → `checkin_credits/claim`）。
  *
- * ## ✅ 登录：浏览器回跳（`auth_callback_url` 指向**本服务**）
+ * ## ✅ 登录：浏览器回跳（`auth_callback_url` 指向**本服务**）+ PKCE
  *
  * 源实现把回调地址写死成 `http://127.0.0.1:<port>/authorize` 并自己起
  * `createServer` 接收（`trae-oauth.ts:565`、`:692`），那是**宿主的**限制，
@@ -28,31 +28,38 @@
  * 因此可以把它指到**本服务自己的 URL**，由 Worker 接住浏览器回跳
  * —— 与 codearts 的 `auth_callback_url` 同一思路（`codearts.ts:723`）。
  *
- * 流程（三步，跨请求状态全部落在登录会话载荷里）：
- * 1. `POST /admin/providers/login/start {provider:'trae'}` → 生成
- *    `machine_id` / `device_id`（各 32 位 hex、**逐账号互异**）与 32 字节
- *    CSPRNG `state`，回 `authUrl` + `callbackUrl`；
- * 2. 浏览器授权后 TRAE 回跳 `GET /login/trae/callback/<state>?<凭证>`
- *    （**免鉴权**：浏览器带不了管理密钥，`state` 就是能力凭证）→ 只把解析出的
- *    凭证材料写回会话；
- * 3. 面板轮询 `GET /admin/providers/login/poll?state=…` 才**真正**调
- *    `ExchangeToken`（+ `GetUserInfo`）并落盘。
+ * ## ✅ 新版是 PKCE 授权码流程（2026-12 重新逆向）
+ *
+ * 现代 TRAE 网页登录走标准 OAuth 2.0 PKCE：前端产物里有
+ * `GetPCAuthCode`（入参 `ClientID/CodeChallenge/CodeChallengeMethod/
+ * RedirectURI/DeviceID/PlatformCode`）与 `ExchangeToken`（支持 `AuthCode` +
+ * `CodeVerifier`）。故本适配器登录发起时生成 verifier、
+ * 登录 URL 带 `code_challenge`，回跳带 `code`，面板轮询时用 verifier 兑换。
+ *
+ * ```text
+ * 1. POST /admin/providers/login/start {provider:'trae'}
+ *    → 生成 machine_id / device_id（各 32 位 hex、逐账号互异）、
+ *      32 字节 CSPRNG state、PKCE verifier，回 authUrl + callbackUrl；
+ * 2. 浏览器授权后 TRAE 回跳 GET /login/trae/callback/<state>?<凭证>
+ *    （免鉴权：浏览器带不了管理密钥，state 就是能力凭证）；
+ * 3. 面板轮询 GET /admin/providers/login/poll?state=…
+ *    才**真正**调 ExchangeToken（+ GetUserInfo）并落盘。
+ * ```
  *
  * ⚠️ **第 3 步刻意只由轮询执行，回调不做交换**：`ExchangeToken` 会**轮换**
  * `refresh_token`（见 {@link refresh}），而回调里的 `ctx.waitUntil` 与面板轮询
  * 是**两个独立请求**，两边都交换就会用同一个旧 refreshToken 打两次 ——
- * 第二次必然失败，且第一次的结果可能被丢弃。codearts 能在回调里轮询是因为
- * 那边的 ticket 换取是**幂等 GET**（`fetchCodeArtsTicket`），trae 不是。
+ * 第二次必然失败，且第一次的结果可能被丢弃。
  *
- * ## ⚠️ 未验证：TRAE 是否接受非 localhost 的 `auth_callback_url`
+ * ## ✅ 兜底：粘贴回跳地址
  *
- * 参考实现与 Go 端**只验证过** `http://127.0.0.1:18080/authorize`
- * （`trae-oauth.ts:4-11` 的文件头明确写着「强制回调 `127.0.0.1`」，
- * 但同处也写着「服务端会原样回跳」）。**本服务用的是自己的 Worker URL**，
- * 两者不同源。若 TRAE 侧对回调地址有白名单/格式校验，浏览器这一程会
- * **停在授权页不跳转**（症状与 `auth_callback_url` 参数名写错时一致）。
- * 这是**未验证**的一环，部署后必须用真实浏览器实测一次；不要因为
- * 代码里写通了就当成可用。
+ * 若浏览器最终停在 `127.0.0.1:18080`（连接失败页），用户可复制地址栏那条
+ * **完整链接**粘进面板 —— `/admin/providers/login/paste` 会用同一套
+ * {@link parseTraeCallback} + {@link exchangeTraeCallback} 解析兑换。
+ * 这条路不依赖浏览器能否访问本服务。
+ *
+ * ⚠️ 自动回跳这一环仍建议用真实浏览器实测一次（症状与 `auth_callback_url`
+ * 参数名写错时一致：停在授权页不跳转）。
  */
 
 import {
@@ -225,6 +232,49 @@ export function generateDeviceId(): string {
   const buf = new Uint8Array(16)
   crypto.getRandomValues(buf)
   return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+// ── PKCE（授权码 + code_verifier） ──
+//
+// ## 为什么必须补这一环（实测发现）
+//
+// TRAE 的 PC 登录是标准 **OAuth 2.0 PKCE**：网页端/客户端从
+// `POST /cloudide/api/v3/trae/oauth/GetPCAuthCode` 拿授权码（请求体含
+// `ClientID / CodeChallenge / CodeChallengeMethod / RedirectURI / DeviceID /
+// PlatformCode`），授权完成后由 `POST /cloudide/api/v3/trae/oauth/ExchangeToken`
+// 用 `AuthCode` + `CodeVerifier` 换 `Token`/`RefreshToken`（字段表见前端
+// `63526.*.js` 的 `TraeGetPCAuthCode` / `TraeExchangeToken`）。
+//
+// ⇒ 旧实现只认「回调直接带 refreshToken」的老流程，遇到 PKCE 只能报
+// 「本实现暂不支持」。现在补齐：登录发起时生成 verifier 存进会话，
+// 回调带 `code` 时用它兑换。
+//
+// ⚠️ `code_verifier` 只在**发起登录的那一次请求**里生成并持久化 ——
+// 它是与授权码绑定的秘密，丢了就只能重新发起登录（不能重新生成后硬凑）。
+
+/** 生成 PKCE `code_verifier`（RFC 7636：32 字节 CSPRNG 的 base64url，43 字符）。 */
+export function generateTraeCodeVerifier(): string {
+  const buf = new Uint8Array(32)
+  crypto.getRandomValues(buf)
+  return base64UrlEncode(buf)
+}
+
+/**
+ * 由 `code_verifier` 计算 `code_challenge`（`S256`：base64url(SHA256(verifier))）。
+ *
+ * ⚠️ `crypto.subtle.digest` 是异步的，故这里返回 Promise —— 与
+ * {@link deriveMarketUserId} 等派生函数同一原因。
+ */
+export async function traeCodeChallengeS256(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))
+  return base64UrlEncode(new Uint8Array(digest))
+}
+
+/** base64url（无填充）编码 —— RFC 7636 要求的形态。 */
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
 /**
@@ -1922,6 +1972,7 @@ export function buildTraeLoginURL(
   machineId: string,
   deviceId: string,
   callbackUrl: string,
+  codeChallenge?: string,
 ): string {
   const params = new URLSearchParams({
     login_version: '1',
@@ -1944,6 +1995,15 @@ export function buildTraeLoginURL(
     x_app_version: TRAE_IDE_VERSION,
     x_app_type: 'stable',
   })
+  // PKCE：有 challenge 时补两个标准参数（无则保持原有的 18 个参数不变）。
+  //
+  // ⚠️ 这两个是**增量**参数 —— 老流程（auth_type=local 直接回传 token）用不到；
+  // 新流程（网页端走 GetPCAuthCode 出 code）必须有它们才能把授权码绑定到
+  // 本次登录的 verifier 上，否则 ExchangeToken 换不了。
+  if (codeChallenge !== undefined && codeChallenge !== '') {
+    params.set('code_challenge', codeChallenge)
+    params.set('code_challenge_method', 'S256')
+  }
   return `${TRAE_CONSOLE_HOST}${TRAE_AUTHORIZATION_PATH}?${params.toString()}`
 }
 
@@ -2145,17 +2205,13 @@ export function parseTraeCallback(rawUrl: string): TraeCallbackParseResult {
   if (authCode.length > 0) info.authCode = authCode
 
   // ── 判定 ──
-  if (info.refreshToken.length === 0 && info.accessToken.length === 0) {
-    if (authCode.length > 0) {
-      // ⚠️ 关键：这是**合法回调**，只是走了我们尚未支持的 PKCE 分支。
-      // 不能判为「无效」，否则错误信息会把排查方向带偏。
-      return {
-        ok: false,
-        authCodeFlow: true,
-        reason: '上游返回了 PKCE 授权码（code/authCodeInfo），本实现暂不支持该流程；'
-          + '请确认 TRAE 授权页是否已切换到新流程',
-      }
-    }
+  //
+  // ⚠️ **PKCE 授权码（`code` / `authCodeInfo`）是合法凭证材料**：
+  // 新版 TRAE 网页登录走 PKCE，回调只有 `code`（没有 refreshToken）。
+  // 旧实现把它判为「无效」并报「本实现暂不支持」，导致上游切流程后把
+  // **合法回调误判为失败**。现在把它当作 `ok`，由 `exchangeTraeCallback`
+  // 用会话里保存的 `codeVerifier` 去兑换。
+  if (info.refreshToken.length === 0 && info.accessToken.length === 0 && authCode.length === 0) {
     return {
       ok: false,
       authCodeFlow: false,
@@ -2178,10 +2234,12 @@ export interface TraeExchangeOptions {
 /**
  * 用回调解出的凭证换取最终凭据（`trae-oauth.ts:365-448` 的 `exchangeTraeCallback`）。
  *
- * 两条分支（`login.sh:168-212`）：
+ * 三条分支（`login.sh:168-212` + PKCE）：
  * 1. 有 `refreshToken` → `POST ExchangeToken` 换新 access
  *    （⚠️ 并**轮换** refreshToken，见 {@link refresh}）；
- * 2. 无 `refreshToken` → 直接用 `userJwt.Token` 兜底，**不走** ExchangeToken。
+ * 2. 无 `refreshToken` 但有 **`authCode`（PKCE）** → `POST ExchangeToken`
+ *    用 `AuthCode` + `CodeVerifier` 兑换（新版网页登录走这条）；
+ * 3. 都没有 → 直接用 `userJwt.Token` 兜底，**不走** ExchangeToken。
  *
  * 随后调 `GetUserInfo` 补齐 uid / nickname / enterpriseId / 脱敏手机号；
  * **失败不阻塞**（回退用回调 `userInfo` 的值，`login.sh:197-209`）。
@@ -2194,11 +2252,12 @@ export interface TraeExchangeOptions {
  * 操作纪律」）。故本项目的接线是：**只有面板轮询调它**（见 `src/index.ts`）。
  *
  * @param callback `parseTraeCallback` 的解出结果
- * @param session 登录时生成的 machineId / deviceId（必须持久化进凭据）
+ * @param session 登录时生成的 machineId / deviceId（必须持久化进凭据）；
+ *   PKCE 流程还要带上发起登录时生成的 `codeVerifier`。
  */
 export async function exchangeTraeCallback(
   callback: TraeCallbackInfo,
-  session: { machineId: string; deviceId: string },
+  session: { machineId: string; deviceId: string; codeVerifier?: string },
   options: TraeExchangeOptions = {},
 ): Promise<ProviderCredential> {
   const fetcher = options.fetcher ?? fetch
@@ -2210,15 +2269,28 @@ export async function exchangeTraeCallback(
   let refreshToken: string
   let expiresAt = 0
 
-  if (callback.refreshToken.length > 0) {
-    // ── 分支 1：ExchangeToken（access + refreshToken 轮换）──
-    const res = await traePostJson(fetcher, `${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, {
+  // PKCE：只有「没有 refreshToken、但回调带了授权码」时才走授权码兑换。
+  const useAuthCode = callback.refreshToken.length === 0 && callback.authCode !== undefined
+
+  if (callback.refreshToken.length > 0 || useAuthCode) {
+    // ── 分支 1 / 2：ExchangeToken（refreshToken 轮换 / PKCE 授权码兑换）──
+    const exchangeBody: Record<string, unknown> = {
       ClientID: TRAE_OAUTH_CLIENT_ID,
-      RefreshToken: callback.refreshToken,
       // ⚠️ 这两个值是**实测常量**，不是占位符（`trae-oauth.ts:376-380`）。
       ClientSecret: '-',
       UserID: '',
-    }, signal)
+    }
+    if (useAuthCode) {
+      exchangeBody.AuthCode = callback.authCode
+      // ⚠️ 有 verifier 就带上；没有时仍尝试（兼容服务端不校验 PKCE 的情形），
+      // 失败会由下方的错误提示指出「缺少 code_verifier」。
+      if (session.codeVerifier !== undefined && session.codeVerifier !== '') {
+        exchangeBody.CodeVerifier = session.codeVerifier
+      }
+    } else {
+      exchangeBody.RefreshToken = callback.refreshToken
+    }
+    const res = await traePostJson(fetcher, `${TRAE_OAUTH_HOST}${TRAE_EXCHANGE_PATH}`, exchangeBody, signal)
     const result = asRecordField(res.body, ['Result', 'result'])
     const token = result === undefined
       ? ''
@@ -2227,7 +2299,11 @@ export async function exchangeTraeCallback(
       throw new ProviderError({
         provider: 'trae',
         httpStatus: res.status,
-        message: `TRAE ExchangeToken 响应缺少 Token（HTTP ${res.status}）：${res.snippet}`,
+        message: `TRAE ExchangeToken 响应缺少 Token（HTTP ${res.status}）：${res.snippet}`
+          + (useAuthCode && (session.codeVerifier === undefined || session.codeVerifier === '')
+            ? '（PKCE 授权码需要 code_verifier：请从面板「发起登录」走完整流程，'
+              + '或粘贴浏览器最终跳转的完整地址）'
+            : ''),
       })
     }
     accessToken = token
@@ -2236,7 +2312,7 @@ export async function exchangeTraeCallback(
     refreshToken = rotated !== '' ? rotated : callback.refreshToken
     expiresAt = resolveTraeExpiry(result, accessToken, 0)
   } else {
-    // ── 分支 2：无 refreshToken，直接用 userJwt.Token 兜底 ──
+    // ── 分支 3：无 refreshToken / 授权码，直接用 userJwt.Token 兜底 ──
     accessToken = callback.accessToken
     refreshToken = ''
     expiresAt = resolveTraeExpiry(undefined, accessToken, 0)
@@ -2401,33 +2477,24 @@ export const traeProvider: Provider = {
   id: 'trae',
   name: 'TRAE（字节跳动）',
   capabilities: {
-    /**
-     * ❌ **不可用**：TRAE **强制回调 `127.0.0.1`**，Worker 接不住。
-     *
-     * ## 实测结论（用户报障「TRAE 登录显示网络错误，请刷新页面重试」）
-     *
-     * 我一度以为 `auth_callback_url` 是通用参数、可以指向本服务的 URL
-     *（codearts 就是这么做的，且能通）。**对 TRAE 不成立**：
-     *
-     * 1. 参考实现的文件头明写 **「TRAE 强制回调 `127.0.0.1`」**
-     *    （`trae-oauth.ts:4-11`），端口固定 18080；
-     * 2. 它的登录流程是 `startCallbackServer(18080)` +
-     *    `auth_callback_url = 'http://127.0.0.1:<port>/authorize'`
-     *    （`trae-oauth.ts:555-566`）—— 回调是**浏览器直连用户本机端口**；
-     * 3. 登录 URL 里的 `auth_type=local` 也在字面上说明这一点
-     *    （`local` = 本机回调）。
-     *
-     * 故用户看到的是 **TRAE 页面自己报的「网络错误」**（它去连
-     * `127.0.0.1:18080` 但那里没有服务在监听），
-     * 而不是我们的回调页 —— 这也解释了为什么那条文案在本仓库里搜不到。
-     *
-     * ⚠️ **不要靠「把地址换成本服务 URL」来修**：这条路在架构上不成立。
-     * 除非 TRAE 将来支持设备码或远程回调，否则只能「粘贴凭据导入」。
-     */
-    login: false,
-    loginBlockedReason:
-      'TRAE 强制回调 127.0.0.1（本机端口），Worker 收不到 —— 这是上游的协议限制，'
-      + '不是本服务的缺失。请从 TRAE 客户端导出凭据后粘贴导入。',
+    // ✅ **可用**（2026-12 重新逆向）：
+    //
+    // 旧结论「TRAE 强制回调 127.0.0.1」是**推断**而非实测 —— 参考实现只是图省事
+    // 把 `auth_callback_url` 写成 `127.0.0.1:<port>` 并自起本地服务器，从未验证
+    // 它是否接受远程回调。新版 TRAE 网页登录是标准 **OAuth 2.0 PKCE**
+    //（前端产物里可逐字核对 `GetPCAuthCode` / `ExchangeToken` 支持
+    // `AuthCode` + `CodeVerifier`）。
+    //
+    // 故现在支持两条路：
+    // 1. **自动回跳**：登录 URL 带 `code_challenge`，浏览器回跳本服务
+    //    `/login/trae/callback/<state>`，面板轮询时用 verifier 兑换；
+    // 2. **粘贴回跳地址兜底**：若浏览器最终停在 `127.0.0.1:18080`（连接失败页），
+    //    用户可复制地址栏完整链接粘进面板，由服务端解析兑换
+    //    （`/admin/providers/login/paste`）。
+    //
+    // ⚠️ 自动回跳仍需真实浏览器最终确认（沙箱无法闭环）；粘贴兜底不依赖
+    // 浏览器能否访问本服务，只要页面把凭证写进了地址栏即可。
+    login: true,
     listModels: true,
     chat: true,
     balance: true,

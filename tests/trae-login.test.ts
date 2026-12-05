@@ -37,9 +37,11 @@ import {
   fixNicknameMojibake,
   generateDeviceId,
   generateMachineId,
+  generateTraeCodeVerifier,
   generateTraeLoginState,
   machineTraceId,
   parseTraeCallback,
+  traeCodeChallengeS256,
   TRAE_AUTHORIZATION_PATH,
   TRAE_CONSOLE_HOST,
   TRAE_LOGIN_CALLBACK_PATH,
@@ -188,6 +190,29 @@ test('⚠️ 登录 URL 必须带齐 18 个参数，且回调参数名是 auth_c
   assert.equal([...params.keys()].length, 18, '参数个数必须恰好 18（多一个都可能被风控拦）')
 })
 
+test('✅ PKCE：传 code_challenge 时登录 URL 追加标准的两个参数', async () => {
+  // 新版 TRAE 网页登录是 OAuth 2.0 PKCE：授权码要绑定 verifier。
+  const verifier = generateTraeCodeVerifier()
+  // RFC 7636：43~128 字符的 base64url（32 字节 → 43 字符）
+  assert.match(verifier, /^[A-Za-z0-9_-]{43}$/, `verifier 形态不对：${verifier}`)
+  const challenge = await traeCodeChallengeS256(verifier)
+  assert.match(challenge, /^[A-Za-z0-9_-]{43}$/, `challenge 形态不对：${challenge}`)
+  // 同样的 verifier 必须得到同样的 challenge（S256 确定性）
+  assert.equal(await traeCodeChallengeS256(verifier), challenge)
+  // ⚠️ 用 RFC 7636 附录 B 的**官方测试向量**锁死算法：
+  // verifier → challenge 必须是标准 base64url(SHA256(...))，编错了上游直接拒。
+  assert.equal(
+    await traeCodeChallengeS256('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'),
+    'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+    'S256 实现必须与 RFC 7636 官方示例一致',
+  )
+
+  const url = new URL(buildTraeLoginURL('m'.repeat(32), 'd'.repeat(32), 'https://x/cb', challenge))
+  assert.equal(url.searchParams.get('code_challenge'), challenge)
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
+  assert.equal([...url.searchParams.keys()].length, 20, '带 challenge 时应为 18+2=20 个参数')
+})
+
 test('⚠️ plugin_version 与 x_app_version 是**两个不同**的值，不可混用', () => {
   // `trae-product.ts:142-145`：pluginVersion（给登录门户）与 ideVersion
   // （chat 端点的模型准入版本）是两个独立字段。
@@ -261,10 +286,10 @@ test('⚠️ refreshToken 缺失时回退 userJwt.RefreshToken，再退 userJwt.
   }
 })
 
-test('⚠️ PKCE 新流程（带 code）是**合法回调**，只是我们暂不支持', () => {
-  // 依据：`trae-oauth.ts:249-259`（出处 `Trae2api-cn/src/main.py:478-484`）：
-  // TRAE 授权页并存两套流程。把带 code 的回调一律判为「无效」，
-  // 一旦上游切换流程就会把合法回调误判为失败，且文案指向错误方向。
+test('✅ PKCE 新流程（带 code）是**合法回调**，必须解出 authCode（不再是「不支持」）', () => {
+  // 新版 TRAE 网页登录走 PKCE：回调只有授权码、没有 refreshToken。
+  // 旧实现把它判为「无效」，上游切换流程后会把合法回调误判为失败 —— 现已修正：
+  // 解析为 ok，并带上 authCode，由 exchangeTraeCallback 用会话里的 verifier 兑换。
   for (const params of [
     { code: 'ac-1' },
     { authCode: 'ac-2' },
@@ -273,11 +298,32 @@ test('⚠️ PKCE 新流程（带 code）是**合法回调**，只是我们暂�
     { authCodeInfo: 'ac-4' },
   ]) {
     const parsed = parseTraeCallback(callbackUrl({ ...params, userInfo: JSON.stringify({ UserID: 'u' }) }))
-    assert.equal(parsed.ok, false, `${JSON.stringify(params)} 应判为 PKCE 流程`)
-    if (parsed.ok) continue
-    assert.equal(parsed.authCodeFlow, true, '必须用 authCodeFlow 标出真实原因')
-    assert.match(parsed.reason, /PKCE/, '原因必须点名 PKCE，不能含糊说「缺少 refreshToken」')
+    assert.equal(parsed.ok, true, `${JSON.stringify(params)} 应判为合法 PKCE 回调`)
+    if (!parsed.ok) continue
+    assert.ok(typeof parsed.info.authCode === 'string' && parsed.info.authCode.length > 0,
+      '必须解出 authCode')
+    assert.equal(parsed.info.refreshToken, '', 'PKCE 回调不应凭空产生 refreshToken')
   }
+})
+
+test('✅ 只有 authCode 的回调：exchangeTraeCallback 用 AuthCode + CodeVerifier 兑换', async () => {
+  const verifier = generateTraeCodeVerifier()
+  const { fetcher, calls } = mockFetcher([
+    () => jsonResponse(EXCHANGE_OK),
+    () => jsonResponse(USER_INFO_OK),
+  ])
+  const credential = await exchangeTraeCallback(
+    { refreshToken: '', accessToken: '', uid: '', nickname: '', enterpriseId: '', authCode: 'AUTH-CODE-1' },
+    { machineId: 'm'.repeat(32), deviceId: 'd'.repeat(32), codeVerifier: verifier },
+    { fetcher, nowMs: 1_700_000_000_000 },
+  )
+  const body = JSON.parse(calls[0]?.body ?? '{}') as Record<string, unknown>
+  assert.equal(body.AuthCode, 'AUTH-CODE-1', '必须把授权码放进 AuthCode')
+  assert.equal(body.CodeVerifier, verifier, '必须带上发起登录时生成的 code_verifier')
+  assert.equal(body.RefreshToken, undefined, 'PKCE 分支不应带 RefreshToken')
+  assert.equal(credential.accessToken, 'ACCESS-NEW')
+  assert.equal(credential.refreshToken, 'REFRESH-ROTATED')
+  assert.equal(credential.extras['machine_id'], 'm'.repeat(32))
 })
 
 test('⚠️ 两种形态同时出现时以 token 为准（PKCE 是回退，不是覆盖）', () => {
@@ -550,6 +596,26 @@ test('⚠️ trae 的回调路由必须**在鉴权检查之前**（浏览器带�
   assert.ok(routeIndex < authIndex, '回调路由必须排在鉴权检查之前，否则浏览器永远收不到结果页')
 })
 
+test('✅ 回调路由必须接受 POST + OPTIONS（有些实现用 fetch 交付凭证）', () => {
+  const src = readFileSync('src/index.ts', 'utf8')
+  const start = src.indexOf('path === TRAE_LOGIN_CALLBACK_PATH')
+  assert.ok(start > 0)
+  // 取该路由分支的代码窗口
+  const block = src.slice(start, start + 900)
+  assert.ok(/request\.method === 'OPTIONS'/.test(block), '必须回预检 OPTIONS')
+  assert.ok(/'POST'/.test(block), '必须允许 POST（否则跨源 fetch 交付会 405）')
+})
+
+test('✅ 必须有「粘贴回调地址」端点（浏览器停在本机端口时的兜底）', () => {
+  const src = readFileSync('src/index.ts', 'utf8')
+  assert.ok(src.includes("path === '/admin/providers/login/paste'"),
+    'index.ts 必须提供 /admin/providers/login/paste')
+  // 面板必须暴露该入口
+  const js = readFileSync('src/panel/assets/app.js.txt', 'utf8')
+  assert.ok(js.includes('/admin/providers/login/paste'),
+    '面板必须有粘贴回调地址的入口')
+})
+
 test('⚠️ 回调**不得**调 ExchangeToken（轮换型 token 只能换一次）', () => {
   // 若回调也换取，回调的 waitUntil 与面板轮询会用同一个旧 refreshToken 各打一次
   // 上游 —— 第二次必然失败，且可能把第一次的凭据丢掉。
@@ -597,29 +663,23 @@ test('⚠️ 失败必须写回会话（否则面板只会一直等到超时）'
 
 // ─────────────────── ⑥ 能力声明 ───────────────────
 
-test('❌ trae 必须声明 login=false —— 它强制回调 127.0.0.1，Worker 接不住', () => {
-  // ## 这是被真实用户实测推翻的结论（2026-10-04）
+test('✅ trae 现在声明 login=true（PKCE 授权码 + 粘贴回调地址兜底）', () => {
+  // ## 结论变更记录（2026-12）
   //
-  // 我曾以为 `auth_callback_url` 是通用参数、可以指向本服务 URL
-  //（codearts 正是这么做且能通），于是把 trae 的 `login` 改成 true。
-  // **对 TRAE 不成立**：用户登录后 TRAE 页面自己报
-  //「网络错误，请刷新页面重试」—— 它去连 `127.0.0.1:18080` 但那里没人监听。
+  // 旧结论是 login=false，依据是「TRAE 强制回调 127.0.0.1」—— 但那是从参考实现
+  // **推断**出来的（它只是自己起 18080 端口，从没试过远程回调），不是实测。
   //
-  // 依据（`deepseek-harness-codearts/src/trae-oauth.ts`）：
-  // - 文件头 `:4-11` 明写「TRAE 强制回调 `127.0.0.1`」，端口固定 18080；
-  // - `:555-566` 起本地服务器并把 `auth_callback_url` 填成
-  //   `http://127.0.0.1:<port>/authorize`；
-  // - 登录 URL 的 `auth_type=local` 字面即「本机回调」。
+  // 重新逆向 `www.trae.cn` 前端产物后确认：新版网页登录是标准 **OAuth 2.0 PKCE**
+  //（`GetPCAuthCode` / `ExchangeToken` 支持 `AuthCode` + `CodeVerifier`）。
+  // 故本服务支持两条路：自动回跳（带 code_challenge）+ 粘贴浏览器地址栏链接
+  //（`/admin/providers/login/paste`）兜底。
   //
-  // ⚠️ 那条错误文案在本仓库里搜不到，正是「不是我们的页面报的」的旁证。
-  //
-  // ⚠️ **不要靠「把地址换成本服务 URL」来修** —— 架构上不成立。
+  // ⚠️ 自动回跳仍需真实浏览器最终确认；但粘贴兜底不依赖浏览器能否访问本服务，
+  // 只要页面把凭证写进地址栏就能完成登录。
   const provider = findProvider('trae')
-  assert.equal(provider?.capabilities.login, false, 'trae 不能声称支持登录')
-  assert.ok(
-    (provider?.capabilities.loginBlockedReason ?? '').includes('127.0.0.1'),
-    '阻塞原因必须点明是「强制回调 127.0.0.1」，而不是含糊的「未实现」',
-  )
+  assert.equal(provider?.capabilities.login, true, '已实现 PKCE + 粘贴兜底，应为 true')
+  assert.equal(provider?.capabilities.loginBlockedReason, undefined,
+    '能力可用时不该再带阻塞原因')
 })
 
 test('trae 的登录原语保留（协议已逆向，将来若上游支持远程回调可直接接回）', () => {

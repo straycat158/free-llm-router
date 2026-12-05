@@ -185,8 +185,10 @@ import {
   exchangeTraeCallback,
   generateMachineId,
   generateDeviceId,
+  generateTraeCodeVerifier,
   generateTraeLoginState,
   parseTraeCallback,
+  traeCodeChallengeS256,
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
@@ -872,6 +874,24 @@ async function pollCodeArtsLogin(
 }
 
 /**
+ * 从一条（可能是用户粘贴的）TRAE 回调 URL 里取出**我们自己的 state**。
+ *
+ * 只有当 URL 的路径形如 `/login/trae/callback/<state>` 时才有值；
+ * 若浏览器最终停在 `127.0.0.1:18080/authorize?...`（上游把回调写死成
+ * 本机端口），这里返回空串 —— 调用方会生成新的设备身份。
+ */
+function traeStateFromUrl(rawUrl: string): string {
+  const escaped = TRAE_LOGIN_CALLBACK_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(`${escaped}/([^/?#]+)`).exec(rawUrl)
+  if (match === null) return ''
+  try {
+    return decodeURIComponent(match[1] ?? '')
+  } catch {
+    return match[1] ?? ''
+  }
+}
+
+/**
  * 浏览器落点：`GET /login/trae/callback/<state>?<TRAE 回传的凭证>`（**免鉴权**）。
  *
  * ## 为什么不鉴权（以及凭什么安全）
@@ -898,22 +918,48 @@ async function pollCodeArtsLogin(
  */
 async function handleTraeCallback(
   env: Env,
+  request: Request,
   url: URL,
   path: string,
 ): Promise<Response> {
-  // ── state：路径优先，其次 query ──
+  // ── 收集参数：query + （部分实现用 POST 提交）请求体 ──
+  //
+  // 兼容三种形态：URL query、JSON body、form-urlencoded body。
+  // 只把**字符串**值并入，避免把嵌套对象当成参数。
+  const search = new URLSearchParams(url.searchParams)
+  if (request.method === 'POST') {
+    const raw = await request.text().catch(() => '')
+    const trimmed = raw.trim()
+    if (trimmed !== '') {
+      let merged = false
+      try {
+        const obj = JSON.parse(trimmed) as unknown
+        if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+          for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+            if (typeof v === 'string') search.set(k, v)
+          }
+          merged = true
+        }
+      } catch { /* 不是 JSON，按表单继续 */ }
+      if (!merged) {
+        try {
+          for (const [k, v] of new URLSearchParams(trimmed)) search.set(k, v)
+        } catch { /* 忽略无法解析的正文 */ }
+      }
+    }
+  }
+
+  // ── state：路径优先，其次 query / 请求体 ──
   let state = path.startsWith(`${TRAE_LOGIN_CALLBACK_PATH}/`)
     ? decodeURIComponent(path.slice(TRAE_LOGIN_CALLBACK_PATH.length + 1))
     : ''
-  const params = url.searchParams
-  if (state === '') state = params.get('state') ?? ''
+  if (state === '') state = search.get('state') ?? ''
 
   // ⚠️ 最坏情况的剥离：若 TRAE 把凭证直接拼在了已有 query 后面，我们会解析出
   // `state = "<state>?refreshToken=…"`（与 codearts 的 `?secret=` 同型风险）。
   // 把 query 部分还原成可解析的 search，否则 state 找不到会话、
   // 而凭证又读不到 —— 表现为「回调页报会话不存在」。
   const questionMark = state.indexOf('?')
-  let search = params
   if (questionMark >= 0) {
     const inner = new URLSearchParams(state.slice(questionMark + 1))
     for (const [key, value] of inner) if (!search.has(key)) search.append(key, value)
@@ -1044,6 +1090,8 @@ async function pollTraeLogin(
 
   const machineId = sessionString(payload, 'machineId')
   const deviceId = sessionString(payload, 'deviceId')
+  // PKCE：verifier 由发起登录时写入会话（`code_verifier` 与授权码绑定）。
+  const codeVerifier = sessionString(payload, 'codeVerifier')
   if (machineId === '' || deviceId === '') {
     return json({
       done: false,
@@ -1056,7 +1104,7 @@ async function pollTraeLogin(
   try {
     credential = await exchangeTraeCallback(
       material as never,
-      { machineId, deviceId },
+      { machineId, deviceId, ...(codeVerifier === '' ? {} : { codeVerifier }) },
       { nowMs: now },
     )
   } catch (error) {
@@ -1293,10 +1341,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ⚠️ 与 codearts 同款，必须在鉴权检查**之前**：浏览器是被 TRAE 重定向过来的。
   // 安全性由 `state`（32 字节 CSPRNG + 10 分钟 TTL + 绑定 trae 会话）保证。
   if (path === TRAE_LOGIN_CALLBACK_PATH || path.startsWith(`${TRAE_LOGIN_CALLBACK_PATH}/`)) {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET', ...securityHeaders() } })
+    // ⚠️ 兼容 GET（顶部跳转）与 POST（有些页面用 fetch/XHR 交付凭证）。
+    // OPTIONS 必须在这里回，否则跨源 fetch 的预检会 405。
+    if (request.method === 'OPTIONS') {
+      return withCors(new Response(null, { status: 204 }))
     }
-    return await handleTraeCallback(env, url, path)
+    if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'POST') {
+      return new Response('Method Not Allowed', {
+        status: 405,
+        headers: { allow: 'GET, HEAD, POST, OPTIONS', ...securityHeaders() },
+      })
+    }
+    return withCors(await handleTraeCallback(env, request, url, path))
   }
 
   // ── 鉴权 ──
@@ -1577,18 +1633,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         expiresInMs: CODEARTS_LOGIN_STATE_TTL_MS,
       })
     }
-    // ── trae（字节 TRAE）：浏览器回跳 + ExchangeToken ──
+    // ── trae（字节 TRAE）：浏览器回跳 + PKCE + ExchangeToken ──
     //
-    // 与 codearts 同型（回调指向**本服务自己的 URL**），但有两处必须照抄的差异：
+    // 与 codearts 同型（回调指向**本服务自己的 URL**），差异：
     //
     // 1. `machine_id` / `device_id` 必须**本次生成并持久化进凭据**
     //    （`trae.ts:17-19`）：它们是设备指纹与签到设备号，且 `device_id`
     //    **逐账号必须互异**（同一天两个账号共用会被「该设备已签到」拦截）。
     //    两者都是 **32 位 hex** —— 不是 16 位纯数字（那是 CodeBuddy 的格式）。
-    // 2. `auth_callback_url` 必须是**我们自己的 URL**。参考实现写死
-    //    `http://127.0.0.1:18080/authorize`（`trae-oauth.ts:4-11`），那是宿主的
-    //    限制；该参数由我们构造并随登录 URL 一起发给 TRAE。
-    //    ⚠️ **未验证**：TRAE 是否接受非 localhost 的回调地址 —— 见 trae.ts 文件头。
+    // 2. 新版是 **PKCE**：发起登录生成 `code_verifier`（存会话）并把
+    //    `code_challenge` 放进登录 URL，授权码回来时用它兑换。
+    // 3. 兜底：若浏览器停在 `127.0.0.1:18080`（连接失败页），用户可把地址栏
+    //    完整链接交给 `/admin/providers/login/paste` 完成登录。
     //
     // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它是这条免鉴权路径上
     // **唯一**的能力凭证 —— 谁拿到 state，谁就能把浏览器的回跳绑到该会话。
@@ -1597,12 +1653,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const state = generateTraeLoginState()
       const machineId = generateMachineId()
       const deviceId = generateDeviceId()
+      // PKCE：发起登录时生成 verifier 并**存进会话**（授权码与它绑定）。
+      const codeVerifier = generateTraeCodeVerifier()
+      const codeChallenge = await traeCodeChallengeS256(codeVerifier)
       // 回调地址取**本次请求的 origin** —— 自定义域与 workers.dev 都自动正确。
       const callbackUrl = buildTraeCallbackUrl(url.origin, state)
-      const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl)
+      const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl, codeChallenge)
       const expiresAt = Date.now() + TRAE_LOGIN_STATE_TTL_MS
       // ⚠️ `expiresAt` 也存进载荷：回调回写凭证时要沿用它（否则每次回跳都会把
       // 窗口续满 —— `getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
+      //
+      // ⚠️ `codeVerifier` 必须持久化：面板轮询是**另一个 HTTP 请求**，
+      // Workers 无跨请求内存，放模块变量会丢，表现为「授权码换不了 token」。
       await pool.saveLoginSession(
         state,
         {
@@ -1611,6 +1673,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           realm: loginRealm,
           machineId,
           deviceId,
+          codeVerifier,
           callbackUrl,
           createdAt: Date.now(),
           expiresAt,
@@ -2132,6 +2195,67 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         400,
       )
     }
+  }
+
+  // ── TRAE 浏览器登录：粘贴回调地址完成（兜底） ──
+  //
+  // 场景：TRAE 授权页可能把浏览器导向 `http://127.0.0.1:18080/authorize?...`
+  // （本机端口，Worker 收不到）。此时浏览器会停在「无法访问此网站」的错误页，
+  // **但地址栏仍保留带凭证的完整 URL** —— 用户把那条 URL 粘进来即可完成登录。
+  //
+  // ⚠️ 这条路同样只由**服务端**做 ExchangeToken（轮换型 token 只能换一次）。
+  // ⚠️ 若粘贴的 URL 里能解析出 state，就复用该会话的 machineId/deviceId/verifier；
+  //    否则生成新的设备身份（等价于「以本设备登录」）。
+  if (path === '/admin/providers/login/paste' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      provider?: string; callbackUrl?: string; url?: string; realm?: string
+    }
+    const providerId = body.provider ?? 'trae'
+    if (providerId !== 'trae') {
+      return jsonError(400, '该端点目前只支持 TRAE（trae）', 'unsupported_provider')
+    }
+    const rawUrl = (body.callbackUrl ?? body.url ?? '').trim()
+    if (rawUrl === '') return jsonError(400, '请粘贴浏览器地址栏里的完整回调链接', 'missing_url')
+
+    const parsed = parseTraeCallback(rawUrl)
+    if (!parsed.ok) {
+      return jsonError(400, `回调链接解析失败：${parsed.reason}`, 'invalid_callback')
+    }
+
+    const state = traeStateFromUrl(rawUrl)
+    let machineId = ''
+    let deviceId = ''
+    let codeVerifier = ''
+    let realm = body.realm ?? 'cn'
+    let pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    if (state !== '') {
+      const saved = await findLoginSession(env, state)
+      if (saved !== undefined && saved.payload['kind'] === 'trae') {
+        machineId = sessionString(saved.payload, 'machineId')
+        deviceId = sessionString(saved.payload, 'deviceId')
+        codeVerifier = sessionString(saved.payload, 'codeVerifier')
+        realm = saved.realm
+        pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+      }
+    }
+    if (machineId === '') machineId = generateMachineId()
+    if (deviceId === '') deviceId = generateDeviceId()
+
+    const now = Date.now()
+    let credential: ProviderCredential
+    try {
+      credential = await exchangeTraeCallback(
+        parsed.info,
+        { machineId, deviceId, ...(codeVerifier === '' ? {} : { codeVerifier }) },
+        { nowMs: now },
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return jsonError(400, `换取凭据失败：${message}`, 'exchange_failed')
+    }
+    const result = await persistProviderCredential(env, credential, now)
+    if (state !== '') await pool.removeLoginSession(state).catch(() => {})
+    return json(result)
   }
 
   // ── 轮询供应商登录结果 ──

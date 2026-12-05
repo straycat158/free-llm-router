@@ -487,7 +487,8 @@ function loginWaitHint(providerId) {
     return '\n\n（完成华为登录后浏览器会跳到本服务的提示页，请回到本面板等待，凭据会自动保存）'
   }
   if (providerId === 'trae') {
-    return '\n\n（完成 TRAE 登录后浏览器会跳到本服务的提示页，请回到本面板等待，凭据会自动保存）'
+    return '\n\n（完成 TRAE 登录后浏览器会跳到本服务的提示页，请回到本面板等待；'
+      + '若浏览器停在 127.0.0.1 的「无法访问」页面，请把地址栏那条完整链接粘贴到下方「粘贴回调地址」框里完成登录）'
   }
   return ''
 }
@@ -2076,6 +2077,43 @@ function renderModalAdd() {
     const out = document.createElement('pre'); out.className = 'out'
     btn.onclick = () => startModalLogin(modalProviderId, out)
     box.appendChild(btn); box.appendChild(out)
+  }
+
+  // ── TRAE：若浏览器最终停在 127.0.0.1（连接失败页），粘贴地址栏链接完成登录 ──
+  //
+  // 为什么需要：TRAE 授权页可能把浏览器导向 `http://127.0.0.1:18080/authorize?...`
+  // —— 那个本机端口没有服务在监听，浏览器会显示「无法访问此网站」，但**地址栏
+  // 仍保留带凭证的完整 URL**。让用户把它粘进来，由服务端解析兑换即可完成登录。
+  if (modalProviderId === 'trae') {
+    const th = document.createElement('h3')
+    th.textContent = '完成 TRAE 登录（粘贴回调地址）'
+    box.appendChild(th)
+    const tip = document.createElement('p'); tip.className = 'hint'
+    tip.textContent = '先点上方「发起登录」并在浏览器完成授权。若浏览器最终停在 127.0.0.1 的'
+      + '「无法访问」页面，请复制地址栏那条完整链接粘贴到这里。'
+    box.appendChild(tip)
+    const ta = document.createElement('textarea')
+    ta.id = 'modal-trae-callback'; ta.rows = 3
+    ta.placeholder = 'http://127.0.0.1:18080/authorize?refreshToken=...'
+    ta.setAttribute('aria-label', 'TRAE 回调地址')
+    box.appendChild(ta)
+    const btn = document.createElement('button'); btn.textContent = '完成登录'
+    btn.onclick = async () => {
+      const v = ta.value.trim()
+      if (v === '') { alert('请先粘贴回调链接'); return }
+      const r = await api('/admin/providers/login/paste', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider: 'trae', callbackUrl: v }),
+      })
+      if (r.ok) {
+        alert('登录成功：' + (r.body.nickname || r.body.uid))
+        ta.value = ''
+        loadModalAccounts(); loadAccounts(); loadPool()
+      } else {
+        alert('登录失败：' + JSON.stringify(r.body))
+      }
+    }
+    box.appendChild(btn)
   }
 
   // 粘贴凭据导入（移到登录**下面**）。
