@@ -19,47 +19,38 @@
  *    `extras` 里，缺失时**现场生成一次并提示**（见 `parseCredential`）。
  * 5. 有**每日签到**（`checkin_credits/status` → `checkin_credits/claim`）。
  *
- * ## ✅ 登录：浏览器回跳（`auth_callback_url` 指向**本服务**）+ PKCE
+ * ## ✅ 登录：本机回调（桌面注册值）+ 粘贴地址（2026-12 实测后定型）
  *
  * 源实现把回调地址写死成 `http://127.0.0.1:<port>/authorize` 并自己起
- * `createServer` 接收（`trae-oauth.ts:565`、`:692`），那是**宿主的**限制，
- * 不是协议的限制：`auth_callback_url` 是**我们构造并随登录 URL 一起发给
- * TRAE** 的普通参数，服务端原样回跳（`trae-oauth.ts:114-115` 的参数表）。
- * 因此可以把它指到**本服务自己的 URL**，由 Worker 接住浏览器回跳
- * —— 与 codearts 的 `auth_callback_url` 同一思路（`codearts.ts:723`）。
+ * `createServer` 接收（`trae-oauth.ts:565`、`:692`）。
  *
- * ## ✅ 新版是 PKCE 授权码流程（2026-12 重新逆向）
- *
- * 现代 TRAE 网页登录走标准 OAuth 2.0 PKCE：前端产物里有
- * `GetPCAuthCode`（入参 `ClientID/CodeChallenge/CodeChallengeMethod/
- * RedirectURI/DeviceID/PlatformCode`）与 `ExchangeToken`（支持 `AuthCode` +
- * `CodeVerifier`）。故本适配器登录发起时生成 verifier、
- * 登录 URL 带 `code_challenge`，回跳带 `code`，面板轮询时用 verifier 兑换。
+ * **实测结论（用户报障 2026-12）**：把 `auth_callback_url` 指向**本服务的远程
+ * URL** 时，TRAE 授权页自己报 **「登录失败」且不跳转**（停在
+ * `www.trae.cn/authorization?...`）⇒ 上游对回调地址做了校验/白名单，远程域名
+ * 不被接受。故本适配器最终采用**桌面客户端注册的那条本机回调**
+ * （{@link TRAE_LOCAL_CALLBACK_URL} = `http://127.0.0.1:18080/authorize`）：
  *
  * ```text
  * 1. POST /admin/providers/login/start {provider:'trae'}
  *    → 生成 machine_id / device_id（各 32 位 hex、逐账号互异）、
- *      32 字节 CSPRNG state、PKCE verifier，回 authUrl + callbackUrl；
- * 2. 浏览器授权后 TRAE 回跳 GET /login/trae/callback/<state>?<凭证>
- *    （免鉴权：浏览器带不了管理密钥，state 就是能力凭证）；
- * 3. 面板轮询 GET /admin/providers/login/poll?state=…
- *    才**真正**调 ExchangeToken（+ GetUserInfo）并落盘。
+ *      32 字节 CSPRNG state、PKCE verifier，回 authUrl + state（本机回调）；
+ * 2. 浏览器完成授权后跳到 http://127.0.0.1:18080/authorize?<凭证>
+ *    （本机无服务监听 → 显示「无法访问此网站」，但**地址栏保留凭证**）；
+ * 3. 用户复制该链接，交给 POST /admin/providers/login/paste
+ *    （面板「完成 TRAE 登录（粘贴回调地址）」），服务端解析并 ExchangeToken 落盘。
  * ```
  *
- * ⚠️ **第 3 步刻意只由轮询执行，回调不做交换**：`ExchangeToken` 会**轮换**
- * `refresh_token`（见 {@link refresh}），而回调里的 `ctx.waitUntil` 与面板轮询
- * 是**两个独立请求**，两边都交换就会用同一个旧 refreshToken 打两次 ——
- * 第二次必然失败，且第一次的结果可能被丢弃。
+ * ## ✅ PKCE 支持
  *
- * ## ✅ 兜底：粘贴回跳地址
+ * 新版网页登录是 OAuth 2.0 PKCE（前端产物里 `GetPCAuthCode` 收
+ * `CodeChallenge/CodeChallengeMethod/RedirectURI`，`ExchangeToken` 收
+ * `AuthCode` + `CodeVerifier`）。登录发起时生成 verifier 存会话；
+ * 粘贴回来的 URL 若带 `code`，用 verifier 兑换；若带头部老流程的
+ * `refreshToken`，走原分支。两条都支持。
  *
- * 若浏览器最终停在 `127.0.0.1:18080`（连接失败页），用户可复制地址栏那条
- * **完整链接**粘进面板 —— `/admin/providers/login/paste` 会用同一套
- * {@link parseTraeCallback} + {@link exchangeTraeCallback} 解析兑换。
- * 这条路不依赖浏览器能否访问本服务。
- *
- * ⚠️ 自动回跳这一环仍建议用真实浏览器实测一次（症状与 `auth_callback_url`
- * 参数名写错时一致：停在授权页不跳转）。
+ * ⚠️ 为什么不在回调里直接交换、也不在 Worker 里起监听：Workers 没有 listen
+ * socket，且 `ExchangeToken` 会**轮换** `refresh_token` —— 交换只做**一次**
+ * （只在 paste / 轮询里做）。
  */
 
 import {
@@ -1914,6 +1905,24 @@ export const TRAE_AUTHORIZATION_PATH = '/authorization'
 export const TRAE_LOGIN_CALLBACK_PATH = '/login/trae/callback'
 
 /**
+ * TRAE **桌面客户端注册的本机回调地址**（真实协议里的固定值）。
+ *
+ * ## 为什么登录要用它，而不是本服务的 URL（2026-12 实测）
+ *
+ * 用户用「`auth_callback_url` = 本服务 URL」登录时，**TRAE 授权页自己报
+ * 「登录失败」且不跳转**（停在 `www.trae.cn/authorization?...`）。这说明上游
+ * 对回调地址做了校验/白名单，远程域名不被接受 —— 与参考实现 `trae-oauth.ts`
+ * 一直把 `auth_callback_url` 固定成 `http://127.0.0.1:18080/authorize` 吻合。
+ *
+ * ⇒ 本服务改用这条**注册值**发起登录：授权完成后浏览器会跳到
+ * `http://127.0.0.1:18080/authorize?<凭证>`（本机没有服务在监听 → 显示
+ * 「无法访问此网站」），**但地址栏保留完整凭证**，用户把它粘贴回面板即可
+ * （`/admin/providers/login/paste`）。这是「无本地监听 socket」环境下唯一
+ * 可靠的浏览器登录方式。
+ */
+export const TRAE_LOCAL_CALLBACK_URL = 'http://127.0.0.1:18080/authorize'
+
+/**
  * 登录会话（= `state`）的有效期：**10 分钟**。
  *
  * 取值与 codearts 一致（`codearts.ts:726-734`）：用户那一程（打开登录页 →
@@ -2477,23 +2486,17 @@ export const traeProvider: Provider = {
   id: 'trae',
   name: 'TRAE（字节跳动）',
   capabilities: {
-    // ✅ **可用**（2026-12 重新逆向）：
+    // ✅ **可用**（2026-12 重新逆向 + 实测定型）：
     //
-    // 旧结论「TRAE 强制回调 127.0.0.1」是**推断**而非实测 —— 参考实现只是图省事
-    // 把 `auth_callback_url` 写成 `127.0.0.1:<port>` 并自起本地服务器，从未验证
-    // 它是否接受远程回调。新版 TRAE 网页登录是标准 **OAuth 2.0 PKCE**
-    //（前端产物里可逐字核对 `GetPCAuthCode` / `ExchangeToken` 支持
-    // `AuthCode` + `CodeVerifier`）。
+    // 旧结论「TRAE 强制回调 127.0.0.1」虽然方向对（远程回调确实不行），但当年
+    // 没验证过、也没做替代方案。现在做法：
+    // 1. 登录用**桌面注册的本机回调** `http://127.0.0.1:18080/authorize`
+    //    （远程 URL 会被授权页判「登录失败」，见 TRAE_LOCAL_CALLBACK_URL）；
+    // 2. 授权完成后浏览器停在 127.0.0.1 的「无法访问」页，但**地址栏保留凭证**；
+    // 3. 用户把链接粘回面板 → `/admin/providers/login/paste` 解析并兑换落盘。
+    // 新版是 OAuth 2.0 PKCE（AuthCode + CodeVerifier），已一并支持。
     //
-    // 故现在支持两条路：
-    // 1. **自动回跳**：登录 URL 带 `code_challenge`，浏览器回跳本服务
-    //    `/login/trae/callback/<state>`，面板轮询时用 verifier 兑换；
-    // 2. **粘贴回跳地址兜底**：若浏览器最终停在 `127.0.0.1:18080`（连接失败页），
-    //    用户可复制地址栏完整链接粘进面板，由服务端解析兑换
-    //    （`/admin/providers/login/paste`）。
-    //
-    // ⚠️ 自动回跳仍需真实浏览器最终确认（沙箱无法闭环）；粘贴兜底不依赖
-    // 浏览器能否访问本服务，只要页面把凭证写进了地址栏即可。
+    // ⚠️ 这条路不依赖 Worker 监听本地端口，也不需要浏览器能访问本服务。
     login: true,
     listModels: true,
     chat: true,

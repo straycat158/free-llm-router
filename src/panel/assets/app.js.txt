@@ -487,8 +487,8 @@ function loginWaitHint(providerId) {
     return '\n\n（完成华为登录后浏览器会跳到本服务的提示页，请回到本面板等待，凭据会自动保存）'
   }
   if (providerId === 'trae') {
-    return '\n\n（完成 TRAE 登录后浏览器会跳到本服务的提示页，请回到本面板等待；'
-      + '若浏览器停在 127.0.0.1 的「无法访问」页面，请把地址栏那条完整链接粘贴到下方「粘贴回调地址」框里完成登录）'
+    return '\n\n（TRAE 授权完成后浏览器会跳到 127.0.0.1 的「无法访问此网站」页面，'
+      + '这是正常的：请复制那一刻地址栏里的完整链接，粘贴到下方「完成 TRAE 登录（粘贴回调地址）」框里点「完成登录」）'
   }
   return ''
 }
@@ -2089,8 +2089,8 @@ function renderModalAdd() {
     th.textContent = '完成 TRAE 登录（粘贴回调地址）'
     box.appendChild(th)
     const tip = document.createElement('p'); tip.className = 'hint'
-    tip.textContent = '先点上方「发起登录」并在浏览器完成授权。若浏览器最终停在 127.0.0.1 的'
-      + '「无法访问」页面，请复制地址栏那条完整链接粘贴到这里。'
+    tip.textContent = '先点上方「发起登录」，在浏览器完成 TRAE 登录。授权完成后浏览器会跳到 '
+      + '127.0.0.1 的「无法访问此网站」页面（这是正常的）——请复制那一刻地址栏里的完整链接，粘贴到这里。'
     box.appendChild(tip)
     const ta = document.createElement('textarea')
     ta.id = 'modal-trae-callback'; ta.rows = 3
@@ -2103,7 +2103,13 @@ function renderModalAdd() {
       if (v === '') { alert('请先粘贴回调链接'); return }
       const r = await api('/admin/providers/login/paste', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider: 'trae', callbackUrl: v }),
+        body: JSON.stringify({
+          provider: 'trae',
+          callbackUrl: v,
+          // 本机回调 URL 不带我们的 state，故把发起登录时的 state 一并回传，
+          // 服务端才能找到对应的 code_verifier / machine_id。
+          state: (typeof window.__traeLoginState === 'string' ? window.__traeLoginState : ''),
+        }),
       })
       if (r.ok) {
         alert('登录成功：' + (r.body.nickname || r.body.uid))
@@ -2379,6 +2385,10 @@ async function startModalLogin(providerId, out) {
   })
   if (!res.ok) { out.textContent = JSON.stringify(res.body, null, 2); return }
   const state = res.body.state
+  // ⚠️ TRAE 用**本机回调**（127.0.0.1），浏览器最终地址里不带我们的 state；
+  // 这里把 state 记在 window 上，供「粘贴回调地址」时回传给服务端，
+  // 让它找到对应的 code_verifier / machine_id。
+  if (providerId === 'trae') window.__traeLoginState = state
   clear(out)
   // ⚠️ 必须走**共享**渲染函数：扫码家（raccoon）返回的是 `qrSvg` 而非 `authUrl`。
   // 我第一版这里直接读 `res.body.authUrl` —— 对扫码家就是 `undefined`，

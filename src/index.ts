@@ -180,7 +180,6 @@ import {
   pollCodeArtsTicket,
 } from './providers/codearts.js'
 import {
-  buildTraeCallbackUrl,
   buildTraeLoginURL,
   exchangeTraeCallback,
   generateMachineId,
@@ -189,6 +188,7 @@ import {
   generateTraeLoginState,
   parseTraeCallback,
   traeCodeChallengeS256,
+  TRAE_LOCAL_CALLBACK_URL,
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
@@ -1635,7 +1635,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     // ── trae（字节 TRAE）：浏览器回跳 + PKCE + ExchangeToken ──
     //
-    // 与 codearts 同型（回调指向**本服务自己的 URL**），差异：
+    // 与 codearts **不同**：TRAE 的回调必须用**桌面注册的本机地址**
+    // （`http://127.0.0.1:18080/authorize`）—— 远程 URL 会被授权页判「登录失败」。
     //
     // 1. `machine_id` / `device_id` 必须**本次生成并持久化进凭据**
     //    （`trae.ts:17-19`）：它们是设备指纹与签到设备号，且 `device_id`
@@ -1643,12 +1644,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //    两者都是 **32 位 hex** —— 不是 16 位纯数字（那是 CodeBuddy 的格式）。
     // 2. 新版是 **PKCE**：发起登录生成 `code_verifier`（存会话）并把
     //    `code_challenge` 放进登录 URL，授权码回来时用它兑换。
-    // 3. 兜底：若浏览器停在 `127.0.0.1:18080`（连接失败页），用户可把地址栏
+    // 3. 完成后浏览器停在 `127.0.0.1:18080`（连接失败页），用户把地址栏
     //    完整链接交给 `/admin/providers/login/paste` 完成登录。
     //
-    // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它是这条免鉴权路径上
-    // **唯一**的能力凭证 —— 谁拿到 state，谁就能把浏览器的回跳绑到该会话。
-    // 它同时是「回调 URL 的路径段」与「登录会话主键」，必须是**同一个值**。
+    // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它绑定登录会话，
+    // 同时用于「粘贴回调地址」时回查本次登录的 verifier / 设备身份。
     if (providerId === 'trae') {
       const state = generateTraeLoginState()
       const machineId = generateMachineId()
@@ -1656,8 +1656,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // PKCE：发起登录时生成 verifier 并**存进会话**（授权码与它绑定）。
       const codeVerifier = generateTraeCodeVerifier()
       const codeChallenge = await traeCodeChallengeS256(codeVerifier)
-      // 回调地址取**本次请求的 origin** —— 自定义域与 workers.dev 都自动正确。
-      const callbackUrl = buildTraeCallbackUrl(url.origin, state)
+      // 回调地址必须用 **TRAE 桌面客户端注册的本机地址**（否则授权页报「登录失败」，
+      // 见 TRAE_LOCAL_CALLBACK_URL 的说明）。授权完成后浏览器停在 127.0.0.1 的
+      // 「无法访问」页，用户复制地址栏链接、交给 `/admin/providers/login/paste` 完成。
+      const callbackUrl = TRAE_LOCAL_CALLBACK_URL
       const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl, codeChallenge)
       const expiresAt = Date.now() + TRAE_LOGIN_STATE_TTL_MS
       // ⚠️ `expiresAt` 也存进载荷：回调回写凭证时要沿用它（否则每次回跳都会把
@@ -2208,7 +2210,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   //    否则生成新的设备身份（等价于「以本设备登录」）。
   if (path === '/admin/providers/login/paste' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
-      provider?: string; callbackUrl?: string; url?: string; realm?: string
+      provider?: string; callbackUrl?: string; url?: string; realm?: string; state?: string
     }
     const providerId = body.provider ?? 'trae'
     if (providerId !== 'trae') {
@@ -2222,7 +2224,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return jsonError(400, `回调链接解析失败：${parsed.reason}`, 'invalid_callback')
     }
 
+    // state 来源：优先从粘贴 URL 的路径里取；TRAE 的**本机回调** URL
+    // （`http://127.0.0.1:18080/authorize?...`）不带我们的 state，故由面板
+    // 在发起登录后把 state 一并回传（`body.state`）。
     const state = traeStateFromUrl(rawUrl)
+      || (typeof body.state === 'string' ? body.state.trim() : '')
     let machineId = ''
     let deviceId = ''
     let codeVerifier = ''

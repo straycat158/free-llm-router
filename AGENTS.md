@@ -2335,16 +2335,14 @@ wrangler **内建** `CompiledWasm` 规则（`globs: ["**/*.wasm"]`），`import 
    - **codearts**：登录跳转链在**服务端会死循环**（浏览器被反复送回登录页），
      且其回调**只认本机 `127.0.0.1` 端口** —— Worker 收不到 ⇒ 只能导入凭据
      （`login: false`，**不变**）。
-   - **trae**：**2026-12 重新逆向，改为 `login: true`**。旧结论「强制回调
-     `127.0.0.1`」是**从参考实现推断**（它只是自己起 18080 端口，从未验证远程
-     回调），不是实测。新版 `www.trae.cn` 网页登录是标准 **OAuth 2.0 PKCE**：
-     前端产物里 `GetPCAuthCode`（入参含 `CodeChallenge/CodeChallengeMethod/
-     RedirectURI`）与 `ExchangeToken`（支持 `AuthCode` + `CodeVerifier`）可逐字
-     核对。故本服务支持①自动回跳（登录 URL 带 `code_challenge`，回跳
-     `/login/trae/callback/<state>`，轮询时用会话里的 verifier 兑换）与
-     ②粘贴回跳地址兜底（若浏览器停在 `127.0.0.1:18080` 连接失败页，用户把
-     地址栏完整链接粘进面板 → `/admin/providers/login/paste` 解析兑换）。
-     ⚠️ 自动回跳仍建议用真实浏览器最终确认；粘贴兜底不依赖浏览器能否访问本服务。
+   - **trae**：**2026-12 改为 `login: true`**。先试了「远程 `auth_callback_url`
+     = 本服务 URL」，用户实测 **TRAE 授权页自己报「登录失败」且不跳转** ⇒ 上游
+     对回调做了校验/白名单，远程域名不被接受（这才印证了「强制本机回调」的方向，
+     但当年没验证也没替代方案）。最终方案：登录用**桌面注册的本机回调**
+     `http://127.0.0.1:18080/authorize`，授权完成后浏览器停在 127.0.0.1 的
+     「无法访问」页但**地址栏保留凭证**，用户把链接粘回面板
+     （`/admin/providers/login/paste`）解析兑换。新版是 OAuth 2.0 PKCE
+     （`AuthCode` + `CodeVerifier`），已一并支持。这条路不需要 Worker 监听端口。
    ⇒ codearts 只能导入凭据；trae 可用浏览器登录。
 5. **cline 设备码登录已接线**（提交 `12df087`，RFC 8628 风格 WorkOS **用户码**式：
    `/admin/providers/login/{start,poll}` 三步 + `/api/v1/auth/register`）。

@@ -46,6 +46,7 @@ import {
   TRAE_CONSOLE_HOST,
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
+  TRAE_LOCAL_CALLBACK_URL,
   TRAE_OAUTH_HOST,
   TRAE_PLUGIN_VERSION,
   TRAE_USER_INFO_PATH,
@@ -614,6 +615,15 @@ test('✅ 必须有「粘贴回调地址」端点（浏览器停在本机端口�
   const js = readFileSync('src/panel/assets/app.js.txt', 'utf8')
   assert.ok(js.includes('/admin/providers/login/paste'),
     '面板必须有粘贴回调地址的入口')
+})
+
+test('✅ 登录必须用桌面注册的本机回调地址（远程回调查询会报「登录失败」）', () => {
+  // 实测：`auth_callback_url` = 本服务 URL 时，TRAE 授权页自己报「登录失败」且不跳转；
+  // 参考实现一直固定成 http://127.0.0.1:18080/authorize（桌面客户端注册值）。
+  assert.equal(TRAE_LOCAL_CALLBACK_URL, 'http://127.0.0.1:18080/authorize')
+  const src = readFileSync('src/index.ts', 'utf8')
+  assert.ok(src.includes('const callbackUrl = TRAE_LOCAL_CALLBACK_URL'),
+    'trae 登录发起必须使用本机回调地址')
 })
 
 test('⚠️ 回调**不得**调 ExchangeToken（轮换型 token 只能换一次）', () => {
