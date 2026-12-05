@@ -657,6 +657,13 @@ test('✅ 登录必须用桌面注册的本机回调地址（远程回调查询�
   const src = readFileSync('src/index.ts', 'utf8')
   assert.ok(src.includes('const callbackUrl = TRAE_LOCAL_CALLBACK_URL'),
     'trae 登录发起必须使用本机回调地址')
+  // ⚠️ 不能带 code_challenge：实测带它会走 PKCE，ExchangeToken 要求
+  // DeviceProof（401 / 20405），而那是桌面客户端的设备密钥，Worker 造不出来。
+  // 不带 challenge 才走老流程（回调直传 refreshToken）。
+  assert.ok(src.includes('buildTraeLoginURL(machineId, deviceId, callbackUrl)'),
+    '登录发起不得传 code_challenge')
+  assert.ok(!src.includes('buildTraeLoginURL(machineId, deviceId, callbackUrl, codeChallenge)'),
+    '登录发起不得传 code_challenge（会触发 DeviceProof 要求）')
 })
 
 test('⚠️ 回调**不得**调 ExchangeToken（轮换型 token 只能换一次）', () => {

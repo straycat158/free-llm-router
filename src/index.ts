@@ -184,11 +184,9 @@ import {
   exchangeTraeCallback,
   generateMachineId,
   generateDeviceId,
-  generateTraeCodeVerifier,
   generateTraeLoginState,
   machineTraceId,
   parseTraeCallback,
-  traeCodeChallengeS256,
   TRAE_LOCAL_CALLBACK_URL,
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
@@ -1650,7 +1648,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         expiresInMs: CODEARTS_LOGIN_STATE_TTL_MS,
       })
     }
-    // ── trae（字节 TRAE）：浏览器回跳 + PKCE + ExchangeToken ──
+    // ── trae（字节 TRAE）：本机回跳 + 粘贴地址 + ExchangeToken ──
     //
     // 与 codearts **不同**：TRAE 的回调必须用**桌面注册的本机地址**
     // （`http://127.0.0.1:18080/authorize`）—— 远程 URL 会被授权页判「登录失败」。
@@ -1659,31 +1657,30 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     //    （`trae.ts:17-19`）：它们是设备指纹与签到设备号，且 `device_id`
     //    **逐账号必须互异**（同一天两个账号共用会被「该设备已签到」拦截）。
     //    两者都是 **32 位 hex** —— 不是 16 位纯数字（那是 CodeBuddy 的格式）。
-    // 2. 新版是 **PKCE**：发起登录生成 `code_verifier`（存会话）并把
-    //    `code_challenge` 放进登录 URL，授权码回来时用它兑换。
+    // 2. ⚠️ **不要带 `code_challenge`**：带上会走 PKCE 分支，回调只给
+    //    `authCodeInfo`；而 `ExchangeToken` 用授权码兑换时上游要求
+    //    **DeviceProof**（实测 HTTP 401 / code 20405 "Device proof required."），
+    //    那是桌面客户端的设备密钥，Worker 造不出来。
+    //    不带 challenge 时走参考实现验证过的老流程：回调直接回传
+    //    `refreshToken` + `userInfo`，用 refreshToken 兑换（本适配器的续期就是
+    //    这条路径，实测可用、不需要 DeviceProof）。
     // 3. 完成后浏览器停在 `127.0.0.1:18080`（连接失败页），用户把地址栏
     //    完整链接交给 `/admin/providers/login/paste` 完成登录。
     //
     // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它绑定登录会话，
-    // 同时用于「粘贴回调地址」时回查本次登录的 verifier / 设备身份。
+    // 同时用于「粘贴回调地址」时回查本次登录的设备身份。
     if (providerId === 'trae') {
       const state = generateTraeLoginState()
       const machineId = generateMachineId()
       const deviceId = generateDeviceId()
-      // PKCE：发起登录时生成 verifier 并**存进会话**（授权码与它绑定）。
-      const codeVerifier = generateTraeCodeVerifier()
-      const codeChallenge = await traeCodeChallengeS256(codeVerifier)
       // 回调地址必须用 **TRAE 桌面客户端注册的本机地址**（否则授权页报「登录失败」，
       // 见 TRAE_LOCAL_CALLBACK_URL 的说明）。授权完成后浏览器停在 127.0.0.1 的
       // 「无法访问」页，用户复制地址栏链接、交给 `/admin/providers/login/paste` 完成。
       const callbackUrl = TRAE_LOCAL_CALLBACK_URL
-      const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl, codeChallenge)
+      const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl)
       const expiresAt = Date.now() + TRAE_LOGIN_STATE_TTL_MS
-      // ⚠️ `expiresAt` 也存进载荷：回调回写凭证时要沿用它（否则每次回跳都会把
+      // ⚠️ `expiresAt` 也存进载荷：粘贴兑换时要沿用它（否则每次回写都会把
       // 窗口续满 —— `getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
-      //
-      // ⚠️ `codeVerifier` 必须持久化：面板轮询是**另一个 HTTP 请求**，
-      // Workers 无跨请求内存，放模块变量会丢，表现为「授权码换不了 token」。
       await pool.saveLoginSession(
         state,
         {
@@ -1692,7 +1689,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           realm: loginRealm,
           machineId,
           deviceId,
-          codeVerifier,
           callbackUrl,
           createdAt: Date.now(),
           expiresAt,
@@ -1702,7 +1698,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // ⚠️ **额外索引**：TRAE 回跳到本机地址后，地址里带的是 `loginTraceID`
       // （= machineTraceId(machineId,deviceId)），**不带我们的 state**。为了让用户
       // 即使刷新过面板、拿不到内存里的 state 也能粘贴完成，这里按 trace 再存一份
-      // 同一载荷 —— 粘贴时用 `trae-trace:<trace>` 反查 verifier / 设备身份。
+      // 同一载荷 —— 粘贴时用 `trae-trace:<trace>` 反查设备身份。
       const trace = machineTraceId(machineId, deviceId)
       await pool.saveLoginSession(
         `trae-trace:${trace}`,
@@ -1712,7 +1708,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           realm: loginRealm,
           machineId,
           deviceId,
-          codeVerifier,
           callbackUrl,
           createdAt: Date.now(),
           expiresAt,
