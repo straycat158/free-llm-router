@@ -2185,9 +2185,14 @@ export function parseTraeCallback(rawUrl: string): TraeCallbackParseResult {
   // 对齐 `trae-oauth.ts:294-295`：query 缺 refreshToken 时回退 userJwt.RefreshToken。
   if (refreshToken.length === 0) refreshToken = jwtRefresh
 
-  // ── PKCE 形态探测：code / authCodeInfo.code ──
+  // ── PKCE 形态探测：code / authCodeInfo.AuthCode ──
   //
-  // `authCodeInfo` 可能是 JSON 字符串，也可能是纯 code 字符串。
+  // ⚠️ 真实回调（2026-12 用户实测）形如：
+  //   `authCodeInfo={"AuthCode":"ua4z...","ExpireAt":...,"ExpireDuration":600000}`
+  // 字段名是**大写开头的 `AuthCode`**。早期实现只找 `code`/`authCode`，
+  // 找不到后落到「原始 authCodeInfo 字符串」兜底 ⇒ 把**整段 JSON**当成授权码
+  // 发给 ExchangeToken ⇒ 上游必然拒绝（表现为「添加失败」）。
+  // 必须显式读 `AuthCode`。
   const authCodeInfo = parseJsonParam(query.get('authCodeInfo'))
   //
   // ⚠️ 逐个来源取第一个**非空**值，不能用 `??` 串起来：`jsonString` 取不到时
@@ -2195,12 +2200,13 @@ export function parseTraeCallback(rawUrl: string): TraeCallbackParseResult {
   const authCodeCandidates: string[] = [
     query.get('code') ?? '',
     query.get('authCode') ?? '',
-    jsonString(authCodeInfo, 'code'),
+    jsonString(authCodeInfo, 'AuthCode'),
     jsonString(authCodeInfo, 'authCode'),
-    // authCodeInfo 为**纯 code 字符串**（非 JSON）时 parseJsonParam 解不出，
-    // 故把原始值也作为兜底候选放在最后 —— 前面能解出 JSON 字段时不会走到这里。
-    query.get('authCodeInfo') ?? '',
+    jsonString(authCodeInfo, 'code'),
   ]
+  // ⚠️ 只有 `authCodeInfo` **不是 JSON 对象**时（即它是一个纯 code 字符串），
+  // 才把原始值当候选。否则会把整段 JSON 误当成授权码。
+  if (authCodeInfo === undefined) authCodeCandidates.push(query.get('authCodeInfo') ?? '')
   const authCode = authCodeCandidates.find((candidate) => candidate.trim().length > 0)?.trim() ?? ''
 
   const info: TraeCallbackInfo = {

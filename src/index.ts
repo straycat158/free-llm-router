@@ -186,6 +186,7 @@ import {
   generateDeviceId,
   generateTraeCodeVerifier,
   generateTraeLoginState,
+  machineTraceId,
   parseTraeCallback,
   traeCodeChallengeS256,
   TRAE_LOCAL_CALLBACK_URL,
@@ -888,6 +889,22 @@ function traeStateFromUrl(rawUrl: string): string {
     return decodeURIComponent(match[1] ?? '')
   } catch {
     return match[1] ?? ''
+  }
+}
+
+/**
+ * 从 TRAE 本机回调 URL 里取 `loginTraceID`（= `machineTraceId(machineId,deviceId)`）。
+ *
+ * 真实回跳形如
+ * `http://127.0.0.1:18080/authorize?...&loginTraceID=27013fd8cd2ab2d6&userInfo=...`
+ * —— 它不带我们的 state，但带这个 trace，可用来反查登录会话。
+ */
+function traeLoginTraceFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.startsWith('http') ? rawUrl : `http://127.0.0.1${rawUrl}`)
+    return parsed.searchParams.get('loginTraceID') ?? parsed.searchParams.get('login_trace_id') ?? ''
+  } catch {
+    return ''
   }
 }
 
@@ -1682,6 +1699,26 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         },
         expiresAt,
       )
+      // ⚠️ **额外索引**：TRAE 回跳到本机地址后，地址里带的是 `loginTraceID`
+      // （= machineTraceId(machineId,deviceId)），**不带我们的 state**。为了让用户
+      // 即使刷新过面板、拿不到内存里的 state 也能粘贴完成，这里按 trace 再存一份
+      // 同一载荷 —— 粘贴时用 `trae-trace:<trace>` 反查 verifier / 设备身份。
+      const trace = machineTraceId(machineId, deviceId)
+      await pool.saveLoginSession(
+        `trae-trace:${trace}`,
+        {
+          provider: 'trae',
+          kind: 'trae',
+          realm: loginRealm,
+          machineId,
+          deviceId,
+          codeVerifier,
+          callbackUrl,
+          createdAt: Date.now(),
+          expiresAt,
+        },
+        expiresAt,
+      ).catch(() => {})
       return json({
         ok: true,
         provider: 'trae',
@@ -2224,11 +2261,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return jsonError(400, `回调链接解析失败：${parsed.reason}`, 'invalid_callback')
     }
 
-    // state 来源：优先从粘贴 URL 的路径里取；TRAE 的**本机回调** URL
-    // （`http://127.0.0.1:18080/authorize?...`）不带我们的 state，故由面板
-    // 在发起登录后把 state 一并回传（`body.state`）。
-    const state = traeStateFromUrl(rawUrl)
+    // state 来源：优先从粘贴 URL 的路径里取；否则用面板回传的 state；
+    // 再否则用 URL 里的 `loginTraceID` 反查（本机回调 URL 不带我们的 state，
+    // 但带 TRACE，可以用 `trae-trace:<trace>` 找回 verifier / 设备身份）。
+    let state = traeStateFromUrl(rawUrl)
       || (typeof body.state === 'string' ? body.state.trim() : '')
+    if (state === '') {
+      const trace = traeLoginTraceFromUrl(rawUrl)
+      if (trace !== '') state = `trae-trace:${trace}`
+    }
     let machineId = ''
     let deviceId = ''
     let codeVerifier = ''

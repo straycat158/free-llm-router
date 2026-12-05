@@ -327,6 +327,35 @@ test('✅ 只有 authCode 的回调：exchangeTraeCallback 用 AuthCode + CodeVe
   assert.equal(credential.extras['machine_id'], 'm'.repeat(32))
 })
 
+test('🔴 真实回调的 authCodeInfo 字段名是**大写 `AuthCode`**（不能把整段 JSON 当授权码）', () => {
+  // 用户实测的真实回跳（节选）：
+  //   authCodeInfo={"AuthCode":"ua4z...","ExpireAt":1796469293025,"ExpireDuration":600000}
+  // 早期实现只找 code/authCode，找不到就落到「原始 authCodeInfo 字符串」兜底，
+  // 于是把**整段 JSON**当成 AuthCode 发给 ExchangeToken ⇒ 必然失败（添加失败）。
+  const info = JSON.stringify({
+    AuthCode: 'ua4zMW8bUXb-kN0YJ2YUCGsLjUMYY_hX6NKIrqvspwc',
+    ExpireAt: 1796469293025,
+    ExpireDuration: 600000,
+  })
+  const parsed = parseTraeCallback(callbackUrl({
+    isRedirect: 'true',
+    scope: 'solo',
+    authCodeInfo: info,
+    loginTraceID: '27013fd8cd2ab2d6',
+    userInfo: JSON.stringify({
+      UserID: '3880657358165772', ScreenName: 'StrayCat', TenantID: '7o2d894p7dr0o4',
+      NonPlainTextMobile: '158******41',
+    }),
+  }))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.info.authCode, 'ua4zMW8bUXb-kN0YJ2YUCGsLjUMYY_hX6NKIrqvspwc',
+    'authCode 必须是 AuthCode 的值，不能是整段 JSON')
+  assert.equal(parsed.info.uid, '3880657358165772')
+  assert.equal(parsed.info.nickname, 'StrayCat')
+  assert.equal(parsed.info.enterpriseId, '7o2d894p7dr0o4')
+})
+
 test('⚠️ 两种形态同时出现时以 token 为准（PKCE 是回退，不是覆盖）', () => {
   // 依据：`trae-oauth.ts:327-344` —— 有 token 就直接用，code 只作提示。
   const parsed = parseTraeCallback(callbackUrl({
@@ -615,6 +644,10 @@ test('✅ 必须有「粘贴回调地址」端点（浏览器停在本机端口�
   const js = readFileSync('src/panel/assets/app.js.txt', 'utf8')
   assert.ok(js.includes('/admin/providers/login/paste'),
     '面板必须有粘贴回调地址的入口')
+  // 粘贴的本机回调 URL 不带我们的 state，但带 loginTraceID —— 必须能用它反查会话，
+  // 否则刷新过面板后粘贴会因拿不到 code_verifier 而失败。
+  assert.ok(src.includes('trae-trace:') && src.includes('traeLoginTraceFromUrl'),
+    '粘贴端点必须支持用 loginTraceID 反查登录会话')
 })
 
 test('✅ 登录必须用桌面注册的本机回调地址（远程回调查询会报「登录失败」）', () => {
